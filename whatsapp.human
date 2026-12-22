@@ -1,0 +1,43 @@
+::: 1
+[the whatsapp MCP reads my WhatsApp through Beeper on signal: chats, their messages, and the attachments](abs:mcps/whatsapp/server.py)
+
+[list chats](abs:mcps/whatsapp/server.py#whatsapp_list_chats) → [read the messages of one chat](abs:mcps/whatsapp/server.py#whatsapp_get_messages) → [download the attachments by their token](abs:mcps/whatsapp/server.py#whatsapp_download_files)
+
+[if there is no query, tag or since, list chats refuses](abs:mcps/whatsapp/server.py#whatsapp_list_chats)
+[a chat matches when each query word is in its name, id, contact name or phone](abs:mcps/whatsapp/server.py#_chat_matches)
+[if there is no since, read messages gives the last 48 hours](abs:mcps/whatsapp/server.py#whatsapp_get_messages)
+[one line for each message: sender, time, and the text or the attachment as [token] "file name"](abs:mcps/whatsapp/server.py#_format_messages)
+[each attachment goes to the disk of signal first, never whole into memory](abs:mcps/whatsapp/server.py#_fetch_to_disk)
+[if the file is 20 MB or less, the agent gets it; else it gets its path and an scp command](abs:mcps/whatsapp/server.py#_download_one)
+[if the download takes more than 25 s, it continues; the next call gives the progress](abs:mcps/whatsapp/server.py#_download_one)
+[tags](abs:mcps/whatsapp/tags.json): family, work, partner, followup. a new tag is made at its first use
+:::
+
+::: 2
+[list chats](abs:mcps/whatsapp/server.py#whatsapp_list_chats):
+    only WhatsApp accounts
+    each result has its tags
+
+[read messages](abs:mcps/whatsapp/server.py#_format_messages):
+    the agent pastes the output verbatim
+    a day header before the first message of each day
+    sender: "< You" or "> <name>"
+    attachment labels: Photo, Video, Voice note, Audio, File, Sticker, Location, Reaction
+
+[download](abs:mcps/whatsapp/server.py#whatsapp_download_files):
+    [token forms](abs:mcps/whatsapp/server.py#_normalize_token): bare hash, <user>_<hash>, full mxc url
+    [the prefix of the token comes from the Beeper account](abs:mcps/whatsapp/server.py#_get_media_prefix). if there is no Beeper account: error
+    names: the real file names, in the order of the tokens
+    location: ~/Downloads/whatsapp/<token>/<file name>
+    [one token has at most one download at a time](abs:mcps/whatsapp/server.py#_start_download). a second call does not start a second download
+    a file that is on disk is not downloaded again
+    [if less than 5 GB of disk stays free, the download stops and the .part file is deleted](abs:mcps/whatsapp/server.py#_fetch_to_disk)
+    if Beeper answers an error: "download failed" and the reason
+    caps: WHATSAPP_INLINE_MAX_MB, WHATSAPP_DISK_RESERVE_MB, WHATSAPP_DOWNLOAD_WAIT_SECONDS
+    why: on 30 Nov 2026 a 1.5 GB zip and its retries filled 10 GB of RAM, and Linux killed the MCP
+
+[tag contacts](abs:mcps/whatsapp/server.py#whatsapp_tag_contacts):
+    each entry: chat id, tags, add or remove
+    if an entry has no chat id or no tags, only that entry fails
+    a chat with no tags is removed from tags.json
+:::

@@ -24,6 +24,7 @@ therefore cannot send a read out through the wrong address.
 |---|---|
 | `PROXY_EXIT_IP` | The required residential exit IP. `playwright_open` fails if the live IP differs. |
 | `PROXY_SOCKS5_PORT` | The local SOCKS5 port used for the IP check. Default `1080`. |
+| `PROXY_IP_CHECK_URL` | The Cloudflare Worker `residential-proxy-ip` that returns the caller IP as `{"ip": ...}`. The IP check calls it through the proxy. |
 | `XBROWSER_PATH` | The browser launcher this server starts. |
 | `XBROWSER_LOG` | Where the launched browser writes stdout/stderr. |
 | `XBROWSER_DISPLAY` | The X display the browser uses. |

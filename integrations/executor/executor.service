@@ -1,0 +1,15 @@
+[Unit]
+Description=Executor local integration server
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=EXECUTOR_KEY_STORAGE=file
+Environment=PATH=@NODE_DIR@:/usr/local/bin:/usr/bin:/bin
+ExecStart=@NODE_DIR@/node @EXECUTOR_BIN@ serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

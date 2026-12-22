@@ -79,3 +79,6 @@ logs/
 
 # Windows
 *.stackdump
+
+# human reader runtime state (events, queue cursor, serve log)
+human/server/

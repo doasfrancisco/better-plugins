@@ -1,0 +1,43 @@
+The hub is one MCP server for all my integrations (Drive, Gmail, Notion), with more than one account for each service. It has two tools: search and execute.
+
+::: server
+the hub is a FastMCP server in mcps/hub. It runs one time as an HTTP server (streamable HTTP) on 0.0.0.0, port 8420, so all Claude sessions share one process and no session starts a new MCP
+:::
+
+::: auth
+each request must have the header "Authorization: Bearer <token>". The hub refuses a request with no token or with a wrong token. The token is in 1Password, and the hub reads it from mcps/hub/.env
+:::
+
+::: service
+the hub runs as a systemd user service: it starts when the VPS starts and it restarts when it fails
+:::
+
+::: catalog
+each service is an adapter with its tools. Each tool has a name (for example drive.search_files), a description, an input schema, and a function
+:::
+
+::: google
+the Drive and Gmail adapters use the [Drive client](abs:mcps/drive/drive_client.py#DriveClient) and the [Gmail client](abs:mcps/gmail/gmail_client.py#GmailClient), with the accounts and tokens that the Drive and Gmail MCPs already have. The tokens refresh with [load_credentials](abs:mcps/drive/auth.py#load_credentials)
+:::
+
+::: notion
+the Notion adapter uses one internal integration token for each workspace, with an alias. Its tools are search, read a page, and query a database
+:::
+
+::: search
+search(query) finds the tools that have the query words in their name or description. For each tool it gives the name, the description, the input schema, and the accounts
+:::
+
+::: execute
+execute(code) runs Python code in the hub process, with no sandbox. Each tool is an async function in the code, for example `await drive.search_files(query="invoice")`. With no account, a read tool uses all accounts and merges the results. The code gives its result with `return`, and execute sends back that result and the print output
+:::
+
+::: writes
+a write tool (move, delete, create, send, trash) needs an account. The server instructions tell the agent to tell me what it will do and to stop for my confirmation before it calls a write tool
+:::
+
+::: install
+an install script installs the service and adds the hub to Claude Code as the user MCP server "hub", with the URL http://100.98.224.50:8420/mcp and the bearer header
+:::
+
+To add a Google account, use the [setup page](abs:mcps/drive/setup_server.py) of the Drive or Gmail MCP. To add a Notion workspace, make an internal integration in Notion and add its token with an alias.

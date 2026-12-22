@@ -23,6 +23,7 @@ load_dotenv(Path(__file__).parent.parent.parent / ".env")
 
 _EXPECTED_IP = os.getenv("PROXY_EXIT_IP", "")
 _SOCKS_PORT = os.getenv("PROXY_SOCKS5_PORT", "1080")
+_IP_CHECK_URL = os.getenv("PROXY_IP_CHECK_URL", "https://residential-proxy-ip.doasfrancisco.workers.dev")
 _XBROWSER = os.getenv("XBROWSER_PATH", "/home/ubuntu/bin/xbrowser")
 _LOG = os.getenv("XBROWSER_LOG", "/tmp/xb.log")
 _DISPLAY = os.getenv("XBROWSER_DISPLAY", ":99")
@@ -61,7 +62,7 @@ def _cdp_up() -> bool:
 def _exit_ip() -> str | None:
     p = subprocess.run(
         ["curl", "-s", "--max-time", "20", "-x", f"socks5h://127.0.0.1:{_SOCKS_PORT}",
-         "https://ipinfo.io/json"],
+         _IP_CHECK_URL],
         capture_output=True, text=True,
     )
     if p.returncode != 0 or not p.stdout.strip():
