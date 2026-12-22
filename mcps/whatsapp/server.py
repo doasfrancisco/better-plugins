@@ -1,6 +1,9 @@
+import hashlib
 import json
 import logging
 import os
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -16,7 +19,9 @@ logging.basicConfig(
 )
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.utilities.types import File
+from beeper_desktop_api import APIConnectionError, APIStatusError, APITimeoutError, NotFoundError
 from beeper_client import build_client
 
 mcp = FastMCP(
@@ -35,7 +40,17 @@ Do NOT summarize, paraphrase, abbreviate, or skip any messages. Show EVERY line.
 Attachments appear as [token] "fileName" in whatsapp_get_messages output.
 To download, pass the tokens to whatsapp_download_files, and pass the matching
 real file names via `names` (same order). Save each returned file to ~/Downloads
-under its returned name (the real fileName when provided).""",
+under its returned name (the real fileName when provided).
+
+To send a WhatsApp message (whatsapp_send_message) — this is a WRITE operation:
+1. Find the chat with whatsapp_list_chats and take its id.
+2. Tell the user EXACTLY what you will send and to whom: the chat name, the chat id,
+   and the full message text, verbatim.
+3. STOP your turn. Do NOT call whatsapp_send_message in the same message.
+   Wait for the user to reply with an explicit confirmation.
+4. Only then call whatsapp_send_message with that chat_id, that exact text, and a new
+   unique client_key. If the call times out or fails with send_outcome_unknown, retry
+   with the SAME client_key; never invent a new key for the same message.""",
 )
 
 _client = None
@@ -310,6 +325,261 @@ def whatsapp_tag_contacts(entries: list[dict]) -> str:
 
     _write_tags(data)
     return "\n".join(lines)
+
+
+_log = logging.getLogger("whatsapp.send")
+_SENT_PATH = Path(__file__).parent / "sent.json"
+_SENT_LOCK = threading.Lock()
+_SENT_KEEP_DAYS = 30
+_SEND_TIMEOUT_SECONDS = 30
+_STALE_SENDING_SECONDS = 120
+_RESOLVE_WAIT_SECONDS = 5
+_RESOLVE_POLL_SECONDS = 0.5
+_CLIENT_KEY_MAX = 200
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _read_sent() -> dict:
+    if not _SENT_PATH.exists():
+        return {}
+    with _SENT_PATH.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write_sent(data: dict) -> None:
+    tmp = _SENT_PATH.with_name(_SENT_PATH.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, _SENT_PATH)
+
+
+def _update_sent(key: str, entry: dict | None) -> None:
+    with _SENT_LOCK:
+        data = _read_sent()
+        if entry is None:
+            data.pop(key, None)
+        else:
+            data[key] = entry
+        _write_sent(data)
+
+
+def _claim_send(key: str, entry: dict) -> dict | None:
+    cutoff = _now() - timedelta(days=_SENT_KEEP_DAYS)
+    with _SENT_LOCK:
+        data = {k: v for k, v in _read_sent().items() if _parse_ts(v["started_at"]) >= cutoff}
+        existing = data.get(key)
+        if existing is None:
+            data[key] = entry
+        _write_sent(data)
+        return existing
+
+
+def _fingerprint(chat_id: str, text: str, reply_to_message_id: str | None) -> str:
+    raw = json.dumps([chat_id, text, reply_to_message_id or ""], ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _sent_result(entry: dict, key: str, duplicate: bool) -> str:
+    return _json({
+        "status": "sent",
+        "chat_id": entry["chat_id"],
+        "message_id": entry["message_id"],
+        "pending_message_id": entry["pending_message_id"],
+        "client_key": key,
+        "duplicate": duplicate,
+    })
+
+
+def _unknown_error(key: str, chat_id: str) -> ToolError:
+    return ToolError(
+        f"send_outcome_unknown: the send with client_key {key!r} to chat {chat_id!r} may or may not "
+        "have reached WhatsApp, and the message was not found in the chat yet. Retry later with the "
+        "SAME client_key; it never sends twice. If you must decide now, read the chat with "
+        "whatsapp_get_messages, and send with a NEW client_key only if the message is not there."
+    )
+
+
+def _beeper_error(exc: Exception) -> ToolError:
+    if isinstance(exc, APIStatusError):
+        return ToolError(f"beeper_error: Beeper answered {exc.status_code}: {exc.message}. Nothing was sent.")
+    return ToolError(f"beeper_unreachable: the Beeper Desktop API did not answer ({type(exc).__name__}). Nothing was sent.")
+
+
+def _find_own_message(client, chat_id: str, text: str, started_at: str) -> str | None:
+    since = (_parse_ts(started_at) - timedelta(minutes=1)).isoformat()
+    try:
+        messages = [_to_dict(m) for m in client.messages.search(chat_ids=[chat_id], date_after=since)]
+    except Exception:
+        _log.exception("lookup of an unknown send failed")
+        return None
+    for m in messages:
+        if m.get("isSender") and (m.get("text") or "").strip() == text.strip():
+            return m.get("id")
+    return None
+
+
+def _handle_existing(client, key: str, fingerprint: str, entry: dict, text: str) -> str:
+    if entry.get("fingerprint") != fingerprint:
+        raise ToolError(
+            f"client_key_conflict: client_key {key!r} was already used for a different chat, text or "
+            "reply. Nothing was sent. Use a new client_key for a new message."
+        )
+    status = entry.get("status")
+    if status == "sent":
+        return _sent_result(entry, key, True)
+    stale = (_now() - _parse_ts(entry["started_at"])).total_seconds() > _STALE_SENDING_SECONDS
+    if status == "sending" and not stale:
+        raise ToolError(
+            f"send_in_progress: a send with client_key {key!r} started at {entry['started_at']} has not "
+            "finished. Nothing new was sent. Retry with the same client_key in a few seconds."
+        )
+    found = _find_own_message(client, entry["chat_id"], text, entry["started_at"])
+    if not found:
+        raise _unknown_error(key, entry["chat_id"])
+    entry.update(status="sent", message_id=found, pending_message_id=entry.get("pending_message_id") or found,
+                 sent_at=_now().isoformat())
+    _update_sent(key, entry)
+    return _sent_result(entry, key, True)
+
+
+def _check_target(client, chat_id: str, reply_to_message_id: str | None) -> None:
+    try:
+        chat = _to_dict(client.chats.retrieve(chat_id))
+    except NotFoundError:
+        raise ToolError(
+            f"chat_not_found: there is no chat with id {chat_id!r}. Nothing was sent. "
+            "Take the id from whatsapp_list_chats."
+        ) from None
+    except Exception as exc:
+        raise _beeper_error(exc) from None
+    if not str(chat.get("accountID") or "").startswith("whatsapp"):
+        raise ToolError(f"not_whatsapp_chat: chat {chat_id!r} is not a WhatsApp chat. Nothing was sent.")
+    if not reply_to_message_id:
+        return
+    try:
+        client.get(f"/v1/chats/{chat_id}/messages/{reply_to_message_id}", cast_to=object)
+    except NotFoundError:
+        raise ToolError(
+            f"reply_not_found: there is no message {reply_to_message_id!r} in chat {chat_id!r}. Nothing was sent."
+        ) from None
+    except Exception as exc:
+        raise _beeper_error(exc) from None
+
+
+def _resolve_message_id(client, chat_id: str, pending_id: str) -> str:
+    deadline = time.monotonic() + _RESOLVE_WAIT_SECONDS
+    while True:
+        try:
+            msg = client.get(f"/v1/chats/{chat_id}/messages/{pending_id}", cast_to=object)
+            if isinstance(msg, dict) and msg.get("id") and msg["id"] != pending_id:
+                return msg["id"]
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return pending_id
+        time.sleep(_RESOLVE_POLL_SECONDS)
+
+
+def _not_sent(exc: Exception) -> bool:
+    if isinstance(exc, APIStatusError):
+        return exc.status_code < 500
+    if isinstance(exc, APIConnectionError):
+        return isinstance(exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout))
+    return False
+
+
+@mcp.tool()
+def whatsapp_send_message(
+    chat_id: str,
+    text: str,
+    client_key: str,
+    reply_to_message_id: str | None = None,
+) -> str:
+    """Send a text message to one WhatsApp chat. WRITE operation: only call it after the user
+    has seen the exact text and the chat, and has confirmed.
+
+      • chat_id             — chat id from whatsapp_list_chats (e.g. "!abc:beeper.local")
+      • text                — the message text, sent as given. Must not be empty.
+      • client_key          — a unique key for THIS message (e.g. a UUID), at most 200 chars.
+                              A retry with the same key never sends twice: it returns the
+                              first result. A new message needs a new key.
+      • reply_to_message_id — optional id of a message in the same chat to reply to.
+
+    Returns JSON: status ("sent"), chat_id, message_id, pending_message_id, client_key,
+    duplicate (true when this key was already sent and nothing new was sent).
+
+    Errors (nothing is sent): empty_text, invalid_client_key, invalid_chat_id, chat_not_found,
+    not_whatsapp_chat, reply_not_found, client_key_conflict, send_in_progress, send_rejected,
+    beeper_error, beeper_unreachable. Error send_outcome_unknown: the result is not known; retry
+    with the same client_key.
+    """
+    if not isinstance(chat_id, str) or not chat_id.strip():
+        raise ToolError("invalid_chat_id: chat_id is empty. Nothing was sent. Take the id from whatsapp_list_chats.")
+    if not isinstance(text, str) or not text.strip():
+        raise ToolError("empty_text: the text is empty. Nothing was sent.")
+    if not isinstance(client_key, str) or not client_key.strip() or len(client_key) > _CLIENT_KEY_MAX:
+        raise ToolError(
+            f"invalid_client_key: client_key must be a non-empty string of at most {_CLIENT_KEY_MAX} "
+            "characters, unique for each message. Nothing was sent."
+        )
+    if reply_to_message_id is not None and not reply_to_message_id.strip():
+        reply_to_message_id = None
+
+    client = _get_client()
+    fingerprint = _fingerprint(chat_id, text, reply_to_message_id)
+
+    with _SENT_LOCK:
+        existing = _read_sent().get(client_key)
+    if existing is not None:
+        return _handle_existing(client, client_key, fingerprint, existing, text)
+
+    _check_target(client, chat_id, reply_to_message_id)
+
+    entry = {
+        "status": "sending",
+        "fingerprint": fingerprint,
+        "chat_id": chat_id,
+        "started_at": _now().isoformat(),
+    }
+    existing = _claim_send(client_key, entry)
+    if existing is not None:
+        return _handle_existing(client, client_key, fingerprint, existing, text)
+
+    params = {"text": text}
+    if reply_to_message_id:
+        params["reply_to_message_id"] = reply_to_message_id
+    try:
+        resp = client.with_options(max_retries=0, timeout=_SEND_TIMEOUT_SECONDS).messages.send(chat_id, **params)
+    except Exception as exc:
+        _log.warning("send failed: key=%s chat=%s error=%s", client_key, chat_id, type(exc).__name__)
+        if _not_sent(exc):
+            _update_sent(client_key, None)
+            if isinstance(exc, APIStatusError):
+                raise ToolError(
+                    f"send_rejected: Beeper refused the message ({exc.status_code}: {exc.message}). Nothing was sent."
+                )
+            raise _beeper_error(exc)
+        entry["status"] = "unknown"
+        _update_sent(client_key, entry)
+        raise _unknown_error(client_key, chat_id)
+
+    sent_chat_id = resp.chat_id or chat_id
+    pending_id = resp.pending_message_id
+    entry.update(
+        status="sent",
+        chat_id=sent_chat_id,
+        pending_message_id=pending_id,
+        message_id=_resolve_message_id(client, sent_chat_id, pending_id),
+        sent_at=_now().isoformat(),
+    )
+    try:
+        _update_sent(client_key, entry)
+    except Exception:
+        _log.exception("could not record sent message: key=%s", client_key)
+    return _sent_result(entry, client_key, False)
 
 
 _BEEPER_BASE = os.getenv("BEEPER_BASE_URL", "http://localhost:23373")

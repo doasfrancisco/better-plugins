@@ -36,6 +36,8 @@ mcps/whatsapp_legacy_v2/backup-*/
 
 # WhatsApp (Beeper-backed) — local tag store
 mcps/whatsapp/tags.json
+mcps/whatsapp/sent.json
+mcps/whatsapp/sent.json.tmp
 
 # GLPI
 mcps/glpi/.session.json
